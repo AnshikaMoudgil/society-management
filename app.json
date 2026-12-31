@@ -1,0 +1,56 @@
+{
+  "expo": {
+    "name": "Society Hub",
+    "slug": "society-management",
+    "version": "1.0.1",
+    "orientation": "portrait",
+    "icon": "./assets/images/PlaygroundImage.png",
+    "scheme": "societymanagement",
+    "userInterfaceStyle": "automatic",
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "in.vacantvectors.societymanagement",
+      "infoPlist": {
+        "ITSAppUsesNonExemptEncryption": false
+      }
+    },
+    "android": {
+      "adaptiveIcon": {
+        "foregroundImage": "./assets/images/PlaygroundImage.png",
+        "backgroundColor": "#ffffff"
+      },
+      "package": "in.vacantvectors.societymanagement"
+    },
+    "web": {
+      "bundler": "metro",
+      "output": "static",
+      "favicon": "./assets/images/PlaygroundImage.jpg"
+    },
+    "plugins": [
+      "expo-router",
+      [
+        "expo-splash-screen",
+        {
+          "image": "./assets/images/PlaygroundImage.jpg",
+          "imageWidth": 200,
+          "resizeMode": "contain",
+          "backgroundColor": "#ffffff"
+        }
+      ],
+      "expo-font",
+      "expo-web-browser",
+      "expo-image",
+      "expo-status-bar"
+    ],
+    "experiments": {
+      "typedRoutes": true
+    },
+    "extra": {
+      "router": {},
+      "eas": {
+        "projectId": "592ce031-1ec2-4799-9666-840d5f8805fc"
+      }
+    },
+    "owner": "sarthakchakraborty"
+  }
+}

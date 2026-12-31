@@ -1,0 +1,287 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function hasValidProfile() {
+      return isSignedIn() &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function userProfile() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function isActiveUser() {
+      return hasValidProfile() && (!('isActive' in userProfile()) || userProfile().isActive != false);
+    }
+
+    function getUserType() {
+      return userProfile().userType;
+    }
+
+    function isPrimary() {
+      return isActiveUser() && getUserType() == 'primary';
+    }
+
+    function isSecondary() {
+      return isActiveUser() && getUserType() == 'secondary';
+    }
+
+    function isGatekeeper() {
+      return isActiveUser() && getUserType() == 'gatekeeper';
+    }
+
+    function isPrimaryOrSecondary() {
+      return isPrimary() || isSecondary();
+    }
+
+    function isPrimaryOrGatekeeper() {
+      return isPrimary() || isGatekeeper();
+    }
+
+    function residentFlatKey() {
+      return ('flatKey' in userProfile() && userProfile().flatKey != null && userProfile().flatKey != '')
+        ? userProfile().flatKey
+        : (('tower' in userProfile() && 'flatNumber' in userProfile() && userProfile().tower != null && userProfile().flatNumber != null)
+          ? (userProfile().tower.upper() + '__' + userProfile().flatNumber.upper())
+          : '');
+    }
+
+    // User profiles:
+    // - Self can read own profile
+    // - Primary Admin can read all profiles and manage gatekeeper active status
+    // - Gatekeeper can read secondary resident profiles for flat destination lookup
+    match /users/{userId} {
+      allow read: if isSignedIn() && (
+        request.auth.uid == userId ||
+        isPrimary() ||
+        (isGatekeeper() && resource.data.userType == 'secondary')
+      );
+      allow create: if false;
+      allow update: if (
+        isPrimary() &&
+        resource.data.userType == 'gatekeeper' &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['isActive', 'updatedAt'])
+      ) || (
+        isSignedIn() &&
+        request.auth.uid == userId &&
+        !request.resource.data.diff(resource.data).affectedKeys()
+          .hasAny(['userType', 'uid', 'email', 'flatKey', 'flatId', 'memberId', 'tower', 'flatNumber', 'isActive'])
+      );
+      allow delete: if false;
+    }
+
+    // Centralized flat records: Primary manages; Gatekeeper reads for destination lookup;
+    // Secondary residents can read only flats they are linked to.
+    match /flats/{flatId} {
+      allow read: if isPrimaryOrGatekeeper() || (
+        isSecondary() &&
+        (request.auth.uid in resource.data.residentUids || flatId == residentFlatKey())
+      );
+      allow create, update: if isPrimary();
+      allow delete: if false;
+    }
+
+    // Flat-to-resident contact mapping
+    match /residentContacts/{flatKey} {
+      allow read: if isPrimaryOrGatekeeper() || (isSecondary() && residentFlatKey() == flatKey);
+      allow create, update: if isPrimary();
+      allow delete: if false;
+    }
+
+    // Members directory: Primary manages; Secondary & Gatekeeper read (for directory / flat lookup)
+    match /members/{memberId} {
+      allow read: if isPrimaryOrSecondary() || isGatekeeper();
+      allow create, update: if isPrimary();
+      allow delete: if false;
+    }
+
+    match /membersHistory/{historyId} {
+      allow read: if isPrimaryOrSecondary();
+      allow create: if isPrimary();
+      allow update, delete: if false;
+    }
+
+    // Staff directory: Primary & Secondary only (Gatekeeper denied)
+    match /staff/{staffId} {
+      allow read, create, update: if isPrimaryOrSecondary();
+      allow delete: if false;
+    }
+
+    match /staff_attendance/{attendanceId} {
+      allow read, create: if isPrimaryOrSecondary();
+      allow update, delete: if false;
+    }
+
+    match /staffAttendance/{attendanceId} {
+      allow read, create: if isPrimaryOrSecondary();
+      allow update, delete: if false;
+    }
+
+    match /staff_history/{historyId} {
+      allow read, create: if isPrimaryOrSecondary();
+      allow update, delete: if false;
+    }
+
+    match /staffHistory/{historyId} {
+      allow read, create: if isPrimaryOrSecondary();
+      allow update, delete: if false;
+    }
+
+    // Visitors: strict lifecycle & role enforcement
+    match /visitors/{visitorId} {
+      allow read: if isPrimaryOrGatekeeper() || (
+        isSecondary() &&
+        residentFlatKey() != '' &&
+        resource.data.flatKey == residentFlatKey()
+      );
+
+      allow create: if (
+        isPrimaryOrGatekeeper() &&
+        request.resource.data.registrationSource == 'security_walkin' &&
+        request.resource.data.status == 'pending_approval' &&
+        request.resource.data.approvalStatus == 'pending'
+      ) || (
+        isPrimaryOrSecondary() &&
+        request.resource.data.registrationSource == 'resident_preregistration' &&
+        request.resource.data.status == 'pre_registered' &&
+        request.resource.data.approvalStatus == 'awaiting_arrival' &&
+        (!isSecondary() || request.resource.data.flatKey == residentFlatKey())
+      );
+
+      allow update: if (
+        // Gatekeeper & Admin cannot approve/reject, cannot bypass rejection, and cannot check in unapproved visitors
+        isPrimaryOrGatekeeper() &&
+        resource.data.status != 'rejected' &&
+        resource.data.approvalStatus != 'rejected' &&
+        request.resource.data.approvalStatus == resource.data.approvalStatus &&
+        (
+          request.resource.data.status != 'checked_in' ||
+          (resource.data.status == 'approved' && resource.data.approvalStatus == 'approved')
+        ) &&
+        (
+          request.resource.data.status != 'checked_out' ||
+          resource.data.status == 'checked_in'
+        )
+      ) || (
+        // Only the destination flat's Secondary (Resident) can approve or reject pending requests
+        isSecondary() &&
+        residentFlatKey() != '' &&
+        resource.data.flatKey == residentFlatKey() &&
+        resource.data.status == 'pending_approval' &&
+        resource.data.approvalStatus == 'pending' &&
+        request.resource.data.approvalStatus in ['approved', 'rejected'] &&
+        request.resource.data.status in ['approved', 'rejected'] &&
+        request.resource.data.diff(resource.data).affectedKeys()
+          .hasOnly(['status', 'approvalStatus', 'approvedByUid', 'approvedByName', 'approvalTimestamp', 'updatedAt'])
+      );
+
+      allow delete: if false;
+    }
+
+    match /visitorApprovals/{visitorId} {
+      allow read: if isPrimaryOrGatekeeper() || (
+        isSecondary() &&
+        residentFlatKey() != '' &&
+        resource.data.flatKey == residentFlatKey()
+      );
+      allow create: if isPrimaryOrGatekeeper();
+      allow update: if isSecondary() &&
+        resource.data.flatKey == residentFlatKey() &&
+        resource.data.status == 'pending' &&
+        request.resource.data.status in ['approved', 'rejected'];
+      allow delete: if false;
+    }
+
+    match /visitorNotifications/{notifId} {
+      allow read: if (
+        isPrimaryOrGatekeeper() && resource.data.targetType == 'security_admin'
+      ) || (
+        isSecondary() &&
+        residentFlatKey() != '' &&
+        resource.data.targetType == 'resident' &&
+        resource.data.flatKey == residentFlatKey()
+      );
+      allow create: if isPrimaryOrGatekeeper() || (
+        isSecondary() &&
+        residentFlatKey() != '' &&
+        request.resource.data.flatKey == residentFlatKey()
+      );
+      allow update: if (
+        (isPrimaryOrGatekeeper() && resource.data.targetType == 'security_admin') ||
+        (isSecondary() && residentFlatKey() != '' && resource.data.targetType == 'resident' && resource.data.flatKey == residentFlatKey())
+      ) && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read']);
+      allow delete: if false;
+    }
+
+    match /visitorActivities/{activityId} {
+      allow read: if isPrimaryOrGatekeeper() || (
+        isSecondary() && resource.data.data.flatKey == residentFlatKey()
+      );
+      allow create: if isPrimaryOrGatekeeper() || (
+        isSecondary() && request.resource.data.data.flatKey == residentFlatKey()
+      );
+      allow update, delete: if false;
+    }
+
+    match /visitorLogs/{activityId} {
+      allow read, create: if isPrimaryOrGatekeeper();
+      allow update, delete: if false;
+    }
+
+    // Amenities & Facilities: Primary & Secondary only (Gatekeeper denied)
+    match /amenities/{facilityId} {
+      allow read: if isPrimary() || (isSecondary() && resource.data.isActive == true);
+      allow create, update: if isPrimary();
+      allow delete: if false;
+    }
+
+    match /amenityRequests/{requestId} {
+      allow read: if isPrimary() || (isSecondary() && resource.data.residentUid == request.auth.uid);
+      allow create: if isPrimaryOrSecondary() &&
+        request.resource.data.residentUid == request.auth.uid &&
+        request.resource.data.status == 'Pending' &&
+        request.resource.data.adminDecision == null;
+      allow update: if isPrimary() || (
+        isSecondary() &&
+        resource.data.residentUid == request.auth.uid &&
+        resource.data.status == 'Pending' &&
+        request.resource.data.status == 'Cancelled' &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'updatedAt'])
+      );
+      allow delete: if false;
+    }
+
+    match /amenityBookings/{bookingId} {
+      allow read: if isPrimary() || (isSecondary() && resource.data.residentUid == request.auth.uid);
+      allow create, update: if isPrimary();
+      allow delete: if false;
+    }
+
+    match /parkingSlots/{slotId} {
+      allow read: if isPrimaryOrSecondary();
+      allow create, update: if isPrimary();
+      allow delete: if false;
+    }
+
+    match /parkingAllocations/{allocationId} {
+      allow read: if isPrimary() || (isSecondary() && resource.data.residentUid == request.auth.uid);
+      allow create, update: if isPrimary();
+      allow delete: if false;
+    }
+
+    match /gymMemberships/{membershipId} {
+      allow read: if isPrimary() || (isSecondary() && resource.data.residentUid == request.auth.uid);
+      allow create, update: if isPrimary();
+      allow delete: if false;
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
